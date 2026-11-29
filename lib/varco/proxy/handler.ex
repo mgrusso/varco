@@ -37,10 +37,7 @@ defmodule Varco.Proxy.Handler do
         |> halt()
 
       :error ->
-        conn
-        |> put_resp_content_type("text/plain")
-        |> send_resp(404, "ACME Challenge Not Found")
-        |> halt()
+        route_request(conn)
     end
   end
 
@@ -52,6 +49,10 @@ defmodule Varco.Proxy.Handler do
   end
 
   def call(conn, _opts) do
+    route_request(conn)
+  end
+
+  defp route_request(conn) do
     start_time = System.monotonic_time()
 
     # Extract Host and Path
@@ -417,7 +418,7 @@ defmodule Varco.Proxy.Handler do
   end
 
   defp should_redirect_to_https?(conn, route) do
-    if route.tls do
+    if route.tls and not String.starts_with?(conn.request_path, "/.well-known/acme-challenge/") do
       case get_req_header(conn, "x-forwarded-proto") do
         [proto | _] ->
           proto
