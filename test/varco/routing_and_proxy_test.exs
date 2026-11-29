@@ -228,6 +228,30 @@ defmodule Varco.RoutingAndProxyTest do
     assert conn.resp_body == "key-auth-string-xyz"
   end
 
+  test "forwards unknown ACME HTTP-01 challenge to matching upstream route without HTTPS redirect", %{
+    upstream_url: upstream_url,
+    proxy_port: proxy_port
+  } do
+    {:ok, _route} =
+      Table.add_route(%{
+        id: "cm-acme-solver",
+        host: "certmanager.local",
+        path: "/.well-known/acme-challenge/cm-token-123",
+        path_type: :exact,
+        upstreams: [upstream_url],
+        tls: true
+      })
+
+    resp =
+      Req.get!(
+        "http://127.0.0.1:#{proxy_port}/.well-known/acme-challenge/cm-token-123",
+        headers: [{"host", "certmanager.local"}],
+        redirect: false
+      )
+
+    assert resp.status == 200
+  end
+
   test "streams large request bodies without 10MB buffering limit", %{
     upstream_url: upstream_url,
     proxy_port: proxy_port
