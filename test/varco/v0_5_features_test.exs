@@ -86,6 +86,7 @@ defmodule Varco.V05FeaturesTest do
 
     assert conn.status == 200
     assert get_resp_header(conn, "x-content-type-options") == ["nosniff"]
+
     assert get_resp_header(conn, "strict-transport-security") == [
              "max-age=31536000; includeSubDomains"
            ]
@@ -209,7 +210,10 @@ defmodule Varco.V05FeaturesTest do
 
     conn = Plug.Test.conn(:get, "/metrics") |> Router.call([])
     assert conn.status == 200
-    assert conn.resp_body =~ ~s(varco_http_requests_total{route="metrics-test-route",status="200"})
+
+    assert conn.resp_body =~
+             ~s(varco_http_requests_total{route="metrics-test-route",status="200"})
+
     assert conn.resp_body =~ ~s(varco_http_request_duration_ms_count{route="metrics-test-route"})
   end
 end

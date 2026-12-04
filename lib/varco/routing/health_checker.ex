@@ -10,7 +10,9 @@ defmodule Varco.Routing.HealthChecker do
   alias Varco.Routing.Table
 
   @table :varco_upstream_health
+  @failures_table :varco_upstream_failures
   @default_interval 10_000
+  @default_failure_threshold 3
 
   # Client API
 
@@ -37,7 +39,49 @@ defmodule Varco.Routing.HealthChecker do
   """
   def set_health(upstream_url, status) when status in [:healthy, :unhealthy] do
     :ets.insert(@table, {upstream_url, status, System.system_time(:second)})
+
+    if status == :healthy and :ets.info(@failures_table) != :undefined do
+      :ets.delete(@failures_table, upstream_url)
+    end
+
     :ok
+  end
+
+  @doc """
+  Records a passive failure for `upstream_url` (circuit breaker).
+  Marks the upstream unhealthy once consecutive failures reach `threshold`
+  (or immediately on `:econnrefused`).
+  """
+  def record_failure(upstream_url, reason \\ :error, threshold \\ @default_failure_threshold)
+      when is_binary(upstream_url) do
+    if reason == :econnrefused do
+      set_health(upstream_url, :unhealthy)
+    else
+      if :ets.info(@failures_table) != :undefined do
+        count = :ets.update_counter(@failures_table, upstream_url, {2, 1}, {upstream_url, 0})
+
+        if count >= threshold do
+          set_health(upstream_url, :unhealthy)
+        end
+      end
+    end
+
+    :ok
+  catch
+    _, _ -> :ok
+  end
+
+  @doc """
+  Resets passive failure count and marks `upstream_url` healthy.
+  """
+  def record_success(upstream_url) when is_binary(upstream_url) do
+    if :ets.info(@failures_table) != :undefined do
+      :ets.delete(@failures_table, upstream_url)
+    end
+
+    :ok
+  catch
+    _, _ -> :ok
   end
 
   @doc """
@@ -59,6 +103,10 @@ defmodule Varco.Routing.HealthChecker do
   def init(opts) do
     if :ets.info(@table) == :undefined do
       :ets.new(@table, [:set, :public, :named_table, read_concurrency: true])
+    end
+
+    if :ets.info(@failures_table) == :undefined do
+      :ets.new(@failures_table, [:set, :public, :named_table, write_concurrency: true])
     end
 
     interval = Keyword.get(opts, :interval, @default_interval)

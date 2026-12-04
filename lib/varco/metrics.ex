@@ -70,7 +70,13 @@ defmodule Varco.Metrics do
 
   @impl true
   def init(_opts) do
-    :ets.new(@table, [:named_table, :public, :set, write_concurrency: true, read_concurrency: true])
+    :ets.new(@table, [
+      :named_table,
+      :public,
+      :set,
+      write_concurrency: true,
+      read_concurrency: true
+    ])
 
     :telemetry.attach(
       "varco-prometheus-metrics",

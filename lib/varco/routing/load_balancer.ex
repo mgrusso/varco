@@ -30,7 +30,12 @@ defmodule Varco.Routing.LoadBalancer do
 
   def select_upstream(%Route{upstreams: [single]}), do: {:ok, single}
 
-  def select_upstream(%Route{id: id, upstreams: upstreams, load_balancer: policy}) do
+  def select_upstream(%Route{
+        id: id,
+        upstreams: upstreams,
+        load_balancer: policy,
+        upstream_weights: weights
+      }) do
     # Filter healthy upstreams
     healthy =
       Enum.filter(upstreams, fn u ->
@@ -39,20 +44,31 @@ defmodule Varco.Routing.LoadBalancer do
 
     # Graceful fallback: if all marked unhealthy, try all
     candidates = if healthy == [], do: upstreams, else: healthy
+    weighted_candidates = expand_weighted_candidates(candidates, weights || %{})
 
     selected =
       case policy do
         :random ->
-          Enum.random(candidates)
+          Enum.random(weighted_candidates)
 
         :round_robin ->
-          round_robin_select(id, candidates)
+          round_robin_select(id, weighted_candidates)
 
         _ ->
-          round_robin_select(id, candidates)
+          round_robin_select(id, weighted_candidates)
       end
 
     {:ok, selected}
+  end
+
+  defp expand_weighted_candidates(candidates, weights) when map_size(weights) == 0, do: candidates
+
+  defp expand_weighted_candidates(candidates, weights) do
+    Enum.flat_map(candidates, fn u ->
+      w = Map.get(weights, u, 1)
+      reps = if is_integer(w) and w > 0, do: min(w, 100), else: 1
+      List.duplicate(u, reps)
+    end)
   end
 
   defp round_robin_select(route_id, candidates) do

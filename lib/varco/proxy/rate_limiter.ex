@@ -30,6 +30,10 @@ defmodule Varco.Proxy.RateLimiter do
     count =
       :ets.update_counter(@table, key, {2, 1}, {key, 0, expires_at})
 
+    if Node.list() != [] do
+      Varco.Cluster.Sync.broadcast_rate_limit_hit(key, expires_at)
+    end
+
     if count <= limit do
       :ok
     else
@@ -40,9 +44,29 @@ defmodule Varco.Proxy.RateLimiter do
 
   def check(_route_id, _client_ip, _), do: :ok
 
+  @doc """
+  Records a rate-limit hit received from a remote cluster peer.
+  """
+  def record_remote_hit(key, expires_at) do
+    if :ets.info(@table) != :undefined do
+      :ets.update_counter(@table, key, {2, 1}, {key, 0, expires_at})
+    end
+
+    :ok
+  catch
+    _, _ -> :ok
+  end
+
   @impl true
   def init(_opts) do
-    :ets.new(@table, [:named_table, :public, :set, write_concurrency: true, read_concurrency: true])
+    :ets.new(@table, [
+      :named_table,
+      :public,
+      :set,
+      write_concurrency: true,
+      read_concurrency: true
+    ])
+
     schedule_cleanup()
     {:ok, %{}}
   end

@@ -59,7 +59,22 @@ defmodule Varco.Discovery.Kubernetes do
 
       strip_path = Map.get(annotations, "varco.io/strip-path", "false") == "true"
       security_headers = Map.get(annotations, "varco.io/security-headers", "false") == "true"
-      upstream_tls_verify = Map.get(annotations, "varco.io/upstream-tls-verify", "false") == "true"
+
+      upstream_tls_verify =
+        Map.get(annotations, "varco.io/upstream-tls-verify", "false") == "true"
+
+      upstream_protocol =
+        cond do
+          p = Map.get(annotations, "varco.io/upstream-protocol") ->
+            if String.downcase(p) in ["http2", "h2c", "grpc", "grpcs"], do: :http2, else: :http1
+
+          proto = Map.get(annotations, "nginx.ingress.kubernetes.io/backend-protocol") ->
+            if String.upcase(proto) in ["GRPC", "GRPCS"], do: :http2, else: :http1
+
+          true ->
+            :http1
+        end
+
       compress = Map.get(annotations, "varco.io/compress", "false") == "true"
       rate_limit = Map.get(annotations, "varco.io/rate-limit")
 
@@ -147,6 +162,7 @@ defmodule Varco.Discovery.Kubernetes do
               max_body_size: max_body_size,
               security_headers: security_headers,
               upstream_tls_verify: upstream_tls_verify,
+              upstream_protocol: upstream_protocol,
               compress: compress,
               rate_limit: rate_limit,
               auth_url: auth_url,
@@ -305,6 +321,120 @@ defmodule Varco.Discovery.Kubernetes do
     end
   end
 
+  @doc """
+  Converts a Kubernetes Gateway API `HTTPRoute` resource map into Varco `Route` structs.
+  Supports `hostnames`, `rules[].matches` (`PathPrefix`, `Exact`), `backendRefs` with `weight`,
+  and `RequestHeaderModifier` / `ResponseHeaderModifier` filters.
+  """
+  @spec http_route_to_routes(map()) :: {:ok, [Route.t()]}
+  def http_route_to_routes(http_route) when is_map(http_route) do
+    metadata = Map.get(http_route, "metadata", %{})
+    spec = Map.get(http_route, "spec", %{})
+    namespace = Map.get(metadata, "namespace", "default")
+    name = Map.get(metadata, "name", "httproute")
+    hosts = Map.get(spec, "hostnames", []) || []
+    rules = Map.get(spec, "rules", []) || []
+
+    routes =
+      for {rule, rule_idx} <- Enum.with_index(rules),
+          backend_refs = Map.get(rule, "backendRefs", []) || [],
+          backend_refs != [] do
+        matches = Map.get(rule, "matches", [%{}]) || [%{}]
+
+        {upstreams, weights} =
+          Enum.reduce(backend_refs, {[], %{}}, fn ref, {u_acc, w_acc} ->
+            svc_name = Map.get(ref, "name")
+            svc_ns = Map.get(ref, "namespace") || namespace
+            port = Map.get(ref, "port", 80)
+            weight = Map.get(ref, "weight", 1)
+
+            if is_binary(svc_name) and svc_name != "" do
+              url = "http://#{svc_name}.#{svc_ns}.svc.cluster.local:#{port}"
+
+              w_acc =
+                if is_integer(weight) and weight > 0, do: Map.put(w_acc, url, weight), else: w_acc
+
+              {u_acc ++ [url], w_acc}
+            else
+              {u_acc, w_acc}
+            end
+          end)
+
+        {req_headers, resp_headers} = extract_gateway_filters(Map.get(rule, "filters", []) || [])
+
+        for {match, match_idx} <- Enum.with_index(matches), upstreams != [] do
+          path_spec = Map.get(match, "path", %{}) || %{}
+          path = Map.get(path_spec, "value", "/")
+          path_type = if Map.get(path_spec, "type") == "Exact", do: :exact, else: :prefix
+          route_id = "k8s-gw-#{namespace}-#{name}-r#{rule_idx}-m#{match_idx}"
+
+          {:ok, route} =
+            Route.new(%{
+              id: route_id,
+              hosts: hosts,
+              path: path,
+              path_type: path_type,
+              upstreams: upstreams,
+              upstream_weights: weights,
+              request_headers: req_headers,
+              response_headers: resp_headers,
+              tls: true,
+              metadata: %{
+                "discovery" => "kubernetes",
+                "kind" => "HTTPRoute",
+                "namespace" => namespace,
+                "httproute_name" => name
+              }
+            })
+
+          route
+        end
+      end
+      |> List.flatten()
+
+    {:ok, routes}
+  end
+
+  defp extract_gateway_filters(filters) do
+    Enum.reduce(filters, {[], []}, fn filter, {req_acc, resp_acc} ->
+      case Map.get(filter, "type") do
+        "RequestHeaderModifier" ->
+          adds =
+            (get_in(filter, ["requestHeaderModifier", "set"]) || []) ++
+              (get_in(filter, ["requestHeaderModifier", "add"]) || [])
+
+          headers = Enum.map(adds, fn h -> {Map.get(h, "name", ""), Map.get(h, "value", "")} end)
+          {req_acc ++ headers, resp_acc}
+
+        "ResponseHeaderModifier" ->
+          adds =
+            (get_in(filter, ["responseHeaderModifier", "set"]) || []) ++
+              (get_in(filter, ["responseHeaderModifier", "add"]) || [])
+
+          headers = Enum.map(adds, fn h -> {Map.get(h, "name", ""), Map.get(h, "value", "")} end)
+          {req_acc, resp_acc ++ headers}
+
+        _ ->
+          {req_acc, resp_acc}
+      end
+    end)
+  end
+
+  defp sync_gateway_http_routes(state) do
+    url = "#{state.api_url}/apis/gateway.networking.k8s.io/v1/httproutes"
+
+    case k8s_get(url, state) do
+      {:ok, 200, %{"items" => items}} when is_list(items) ->
+        Enum.flat_map(items, fn hr ->
+          {:ok, routes} = http_route_to_routes(hr)
+          routes
+        end)
+
+      _ ->
+        []
+    end
+  end
+
   # Server Callbacks
 
   @impl true
@@ -419,7 +549,7 @@ defmodule Varco.Discovery.Kubernetes do
               {:ok, routes} -> routes
               _ -> []
             end
-          end)
+          end) ++ sync_gateway_http_routes(state)
 
         # 2. Sync referenced TLS secrets (cert-manager support with resourceVersion caching)
         {synced_secrets_count, updated_synced_secrets} =

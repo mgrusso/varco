@@ -32,7 +32,8 @@ defmodule Varco.Server do
            scheme: :http,
            port: http_port,
            thousand_island_options: [
-             num_acceptors: 100
+             num_acceptors: 100,
+             shutdown_timeout: 15_000
            ]}
 
         [http_spec | children]
@@ -51,6 +52,7 @@ defmodule Varco.Server do
            port: https_port,
            thousand_island_options: [
              num_acceptors: 100,
+             shutdown_timeout: 15_000,
              transport_options:
                default_opts ++
                  [

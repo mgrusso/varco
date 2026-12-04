@@ -21,6 +21,8 @@ defmodule Varco.Routing.Route do
             max_body_size: 104_857_600,
             security_headers: false,
             upstream_tls_verify: false,
+            upstream_protocol: :http1,
+            upstream_weights: %{},
             compress: false,
             rate_limit: nil,
             auth_url: nil,
@@ -42,6 +44,8 @@ defmodule Varco.Routing.Route do
           max_body_size: pos_integer() | :infinity,
           security_headers: boolean(),
           upstream_tls_verify: boolean(),
+          upstream_protocol: :http1 | :http2,
+          upstream_weights: %{optional(String.t()) => pos_integer()},
           compress: boolean(),
           rate_limit: %{requests: pos_integer(), window_ms: pos_integer()} | nil,
           auth_url: String.t() | nil,
@@ -112,9 +116,28 @@ defmodule Varco.Routing.Route do
         end
 
       normalized_upstreams = Enum.map(upstreams, &normalize_upstream_url/1)
-      max_body_size = parse_max_body_size(get_val(attrs, :max_body_size) || get_val(attrs, "max_body_size"))
+
+      max_body_size =
+        parse_max_body_size(get_val(attrs, :max_body_size) || get_val(attrs, "max_body_size"))
+
       security_headers = get_bool(attrs, :security_headers, false)
       upstream_tls_verify = get_bool(attrs, :upstream_tls_verify, false)
+
+      upstream_protocol =
+        case get_val(attrs, :upstream_protocol) || get_val(attrs, "upstream_protocol") do
+          p when p in [:http2, "http2", "h2c", "grpc", "grpcs"] -> :http2
+          _ -> :http1
+        end
+
+      upstream_weights =
+        case get_val(attrs, :upstream_weights) || get_val(attrs, "upstream_weights") do
+          %{} = w ->
+            Map.new(w, fn {k, v} -> {normalize_upstream_url(to_string(k)), v} end)
+
+          _ ->
+            %{}
+        end
+
       compress = get_bool(attrs, :compress, false)
       rate_limit = parse_rate_limit(get_val(attrs, :rate_limit) || get_val(attrs, "rate_limit"))
       auth_url = get_string(attrs, :auth_url) || get_string(attrs, "auth_url")
@@ -139,6 +162,8 @@ defmodule Varco.Routing.Route do
         max_body_size: max_body_size,
         security_headers: security_headers,
         upstream_tls_verify: upstream_tls_verify,
+        upstream_protocol: upstream_protocol,
+        upstream_weights: upstream_weights,
         compress: compress,
         rate_limit: rate_limit,
         auth_url: auth_url,

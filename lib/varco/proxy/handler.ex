@@ -10,8 +10,8 @@ defmodule Varco.Proxy.Handler do
   import Plug.Conn
   require Logger
 
-  alias Varco.Routing.{Table, LoadBalancer}
-  alias Varco.Proxy.RateLimiter
+  alias Varco.Routing.{Table, LoadBalancer, HealthChecker}
+  alias Varco.Proxy.{RateLimiter, TrustedProxies}
   alias Varco.TLS.ACME
 
   @hop_by_hop_headers [
@@ -106,18 +106,50 @@ defmodule Varco.Proxy.Handler do
         timeout = route.timeout || 300_000
         max_body_size = route.max_body_size || 104_857_600
 
-        case read_client_body(conn, timeout, max_body_size) do
-          {:error, :payload_too_large, err_conn} ->
-            emit_telemetry(start_time, err_conn, 413, route.id, first_upstream, 0)
+        case check_content_length(conn, max_body_size) do
+          :payload_too_large ->
+            emit_telemetry(start_time, conn, 413, route.id, first_upstream, 0)
 
-            err_conn
+            conn
             |> put_resp_content_type("text/plain")
             |> send_resp(413, "Payload Too Large")
             |> halt()
 
-          {:ok, body, conn} ->
-            remaining = Enum.reject(route.upstreams, &(&1 == first_upstream))
-            attempt_upstreams(conn, route, [first_upstream | remaining], body, timeout, start_time)
+          :ok ->
+            if should_stream_request_body?(conn, route) do
+              stream = build_request_body_stream(conn, timeout, max_body_size)
+
+              forward_to_upstream(
+                conn,
+                route,
+                first_upstream,
+                {:stream, stream},
+                timeout,
+                start_time
+              )
+            else
+              case read_client_body(conn, timeout, max_body_size) do
+                {:error, :payload_too_large, err_conn} ->
+                  emit_telemetry(start_time, err_conn, 413, route.id, first_upstream, 0)
+
+                  err_conn
+                  |> put_resp_content_type("text/plain")
+                  |> send_resp(413, "Payload Too Large")
+                  |> halt()
+
+                {:ok, body, conn} ->
+                  remaining = Enum.reject(route.upstreams, &(&1 == first_upstream))
+
+                  attempt_upstreams(
+                    conn,
+                    route,
+                    [first_upstream | remaining],
+                    body,
+                    timeout,
+                    start_time
+                  )
+              end
+            end
         end
 
       {:error, :no_upstreams} ->
@@ -331,10 +363,26 @@ defmodule Varco.Proxy.Handler do
     do_forward_to_upstream(conn, route, upstream, target_url, headers, body, timeout, start_time)
   end
 
-  defp do_forward_to_upstream(conn, route, upstream, target_url, headers, body, timeout, start_time) do
+  defp do_forward_to_upstream(
+         conn,
+         route,
+         upstream,
+         target_url,
+         headers,
+         body,
+         timeout,
+         start_time
+       ) do
     case parse_method(conn.method) do
       {:ok, method} ->
-        finch_name = if route.upstream_tls_verify, do: Varco.FinchVerified, else: Varco.Finch
+        finch_name =
+          case {route.upstream_protocol, route.upstream_tls_verify} do
+            {:http2, true} -> Varco.FinchH2Verified
+            {:http2, false} -> Varco.FinchH2
+            {_, true} -> Varco.FinchVerified
+            {_, false} -> Varco.Finch
+          end
+
         finch_req = Finch.build(method, target_url, headers, body)
         should_compress = (route.compress || compress_global?()) && accepts_gzip?(conn)
 
@@ -350,108 +398,128 @@ defmodule Varco.Proxy.Handler do
         }
 
         result =
-          Finch.stream(
-            finch_req,
-            finch_name,
-            acc_init,
-            fn
-              {:status, status}, acc ->
-                %{acc | status: status}
+          try do
+            Finch.stream(
+              finch_req,
+              finch_name,
+              acc_init,
+              fn
+                {:status, status}, acc ->
+                  %{acc | status: status}
 
-              {:headers, upstream_headers}, acc ->
-                cleaned_headers = filter_hop_by_hop(upstream_headers)
-                has_encoding = header_present?(cleaned_headers, "content-encoding")
-                compress_now = acc.should_compress and not has_encoding and acc.status in 200..299
+                {:headers, upstream_headers}, acc ->
+                  cleaned_headers = filter_hop_by_hop(upstream_headers)
+                  has_encoding = header_present?(cleaned_headers, "content-encoding")
 
-                cleaned_headers =
-                  if compress_now do
-                    Enum.reject(cleaned_headers, fn {k, _} ->
-                      String.downcase(k) == "content-length"
-                    end)
-                  else
-                    cleaned_headers
-                  end
+                  compress_now =
+                    acc.should_compress and not has_encoding and acc.status in 200..299
 
-                c =
-                  Enum.reduce(cleaned_headers, acc.conn, fn {k, v}, current_conn ->
-                    key = String.downcase(k)
-
-                    if key in [
-                         "set-cookie",
-                         "www-authenticate",
-                         "proxy-authenticate",
-                         "link",
-                         "warning"
-                       ] do
-                      prepend_resp_headers(current_conn, [{key, v}])
+                  cleaned_headers =
+                    if compress_now do
+                      Enum.reject(cleaned_headers, fn {k, _} ->
+                        String.downcase(k) == "content-length"
+                      end)
                     else
-                      put_resp_header(current_conn, key, v)
+                      cleaned_headers
                     end
-                  end)
 
-                {c, zstream} =
-                  if compress_now do
-                    z = :zlib.open()
-                    :ok = :zlib.deflateInit(z, :default, :deflated, 16 + 15, 8, :default)
+                  c =
+                    Enum.reduce(cleaned_headers, acc.conn, fn {k, v}, current_conn ->
+                      key = String.downcase(k)
 
-                    c =
+                      if key in [
+                           "set-cookie",
+                           "www-authenticate",
+                           "proxy-authenticate",
+                           "link",
+                           "warning"
+                         ] do
+                        prepend_resp_headers(current_conn, [{key, v}])
+                      else
+                        put_resp_header(current_conn, key, v)
+                      end
+                    end)
+
+                  {c, zstream} =
+                    if compress_now do
+                      z = :zlib.open()
+                      :ok = :zlib.deflateInit(z, :default, :deflated, 16 + 15, 8, :default)
+
+                      c =
+                        c
+                        |> put_resp_header("content-encoding", "gzip")
+                        |> put_resp_header("vary", "accept-encoding")
+
+                      {c, z}
+                    else
+                      {c, nil}
+                    end
+
+                  c =
+                    if acc.security_headers do
+                      apply_security_headers(c)
+                    else
                       c
-                      |> put_resp_header("content-encoding", "gzip")
-                      |> put_resp_header("vary", "accept-encoding")
+                    end
 
-                    {c, z}
+                  c =
+                    Enum.reduce(acc.custom_resp_headers, c, fn {k, v}, current_conn ->
+                      put_resp_header(current_conn, String.downcase(k), v)
+                    end)
+
+                  # Send chunked header to client
+                  c = send_chunked(c, acc.status)
+                  %{acc | conn: c, started: true, zstream: zstream}
+
+                {:data, chunk}, acc ->
+                  payload =
+                    case acc.zstream do
+                      nil -> chunk
+                      z -> IO.iodata_to_binary(:zlib.deflate(z, chunk))
+                    end
+
+                  if byte_size(payload) > 0 do
+                    case chunk(acc.conn, payload) do
+                      {:ok, c} ->
+                        %{acc | conn: c, bytes: acc.bytes + byte_size(payload)}
+
+                      {:error, :closed} ->
+                        acc
+                    end
                   else
-                    {c, nil}
+                    acc
                   end
 
-                c =
-                  if acc.security_headers do
-                    apply_security_headers(c)
-                  else
-                    c
-                  end
-
-                c =
-                  Enum.reduce(acc.custom_resp_headers, c, fn {k, v}, current_conn ->
-                    put_resp_header(current_conn, String.downcase(k), v)
-                  end)
-
-                # Send chunked header to client
-                c = send_chunked(c, acc.status)
-                %{acc | conn: c, started: true, zstream: zstream}
-
-              {:data, chunk}, acc ->
-                payload =
-                  case acc.zstream do
-                    nil -> chunk
-                    z -> IO.iodata_to_binary(:zlib.deflate(z, chunk))
-                  end
-
-                if byte_size(payload) > 0 do
-                  case chunk(acc.conn, payload) do
-                    {:ok, c} ->
-                      %{acc | conn: c, bytes: acc.bytes + byte_size(payload)}
-
-                    {:error, :closed} ->
-                      acc
-                  end
-                else
+                {:trailers, _trailers}, acc ->
                   acc
-                end
-            end,
-            receive_timeout: timeout,
-            request_timeout: timeout
-          )
+              end,
+              receive_timeout: timeout,
+              request_timeout: timeout
+            )
+          catch
+            {:varco_stream_abort, :payload_too_large} ->
+              {:error, :payload_too_large}
+          end
 
         case result do
           {:ok, %{conn: completed_conn, status: status, bytes: bytes, zstream: zstream}} ->
+            HealthChecker.record_success(upstream)
             {completed_conn, bytes} = finish_gzip_stream(completed_conn, zstream, bytes)
             emit_telemetry(start_time, completed_conn, status, route.id, upstream, bytes)
             halt(completed_conn)
 
+          {:error, :payload_too_large} ->
+            emit_telemetry(start_time, conn, 413, route.id, upstream, 0)
+
+            conn
+            |> put_resp_content_type("text/plain")
+            |> send_resp(413, "Payload Too Large")
+            |> halt()
+
           {:error, reason, %{started: false, zstream: zstream}} ->
             close_gzip_stream(zstream)
             Process.delete(:varco_last_conn)
+            HealthChecker.record_failure(upstream, extract_error_reason(reason))
 
             if retryable_error?(reason) do
               {:retry, reason}
@@ -468,12 +536,14 @@ defmodule Varco.Proxy.Handler do
           {:error, reason, %{conn: error_conn, started: true, zstream: zstream}} ->
             close_gzip_stream(zstream)
             Process.delete(:varco_last_conn)
+            HealthChecker.record_failure(upstream, extract_error_reason(reason))
             Logger.error("Upstream connection error mid-stream (#{upstream}): #{inspect(reason)}")
             emit_telemetry(start_time, error_conn, 502, route.id, upstream, 0)
             halt(error_conn)
 
           {:error, reason} ->
             Process.delete(:varco_last_conn)
+            HealthChecker.record_failure(upstream, extract_error_reason(reason))
 
             if retryable_error?(reason) do
               {:retry, reason}
@@ -625,8 +695,11 @@ defmodule Varco.Proxy.Handler do
 
           read_opts =
             case max_size do
-              :infinity -> [length: 100 * 1024 * 1024, read_length: chunk_size, read_timeout: timeout]
-              limit -> [length: limit, read_length: chunk_size, read_timeout: timeout]
+              :infinity ->
+                [length: 100 * 1024 * 1024, read_length: chunk_size, read_timeout: timeout]
+
+              limit ->
+                [length: limit, read_length: chunk_size, read_timeout: timeout]
             end
 
           case read_body(conn, read_opts) do
@@ -638,7 +711,14 @@ defmodule Varco.Proxy.Handler do
               end
 
             {:more, chunk, conn} ->
-              read_more_client_body(conn, [chunk], byte_size(chunk), max_size, chunk_size, timeout)
+              read_more_client_body(
+                conn,
+                [chunk],
+                byte_size(chunk),
+                max_size,
+                chunk_size,
+                timeout
+              )
 
             {:error, reason} ->
               Logger.warning("Error reading client request body: #{inspect(reason)}")
@@ -771,9 +851,73 @@ defmodule Varco.Proxy.Handler do
   end
 
   defp retryable_error?(%Finch.Error{reason: reason}), do: reason in [:econnrefused, :closed]
-  defp retryable_error?(%Mint.TransportError{reason: reason}), do: reason in [:econnrefused, :closed]
+
+  defp retryable_error?(%Mint.TransportError{reason: reason}),
+    do: reason in [:econnrefused, :closed]
+
   defp retryable_error?(%{reason: reason}) when reason in [:econnrefused, :closed], do: true
   defp retryable_error?(_), do: false
+
+  defp extract_error_reason(%{reason: reason}), do: reason
+  defp extract_error_reason(reason), do: reason
+
+  defp should_stream_request_body?(conn, route) do
+    has_request_body?(conn) and
+      (length(route.upstreams) <= 1 or content_length_gt?(conn, 1_048_576))
+  end
+
+  defp content_length_gt?(conn, threshold) do
+    case get_req_header(conn, "content-length") do
+      [val | _] ->
+        case Integer.parse(val) do
+          {len, ""} -> len > threshold
+          _ -> false
+        end
+
+      _ ->
+        false
+    end
+  end
+
+  defp build_request_body_stream(conn, timeout, max_size) do
+    Stream.resource(
+      fn -> {conn, 0, :cont} end,
+      fn
+        {_c, _total, :done} ->
+          {:halt, nil}
+
+        {c, total, :cont} ->
+          chunk_size = 1024 * 1024
+
+          case read_body(c, length: chunk_size, read_length: chunk_size, read_timeout: timeout) do
+            {:ok, "", next_c} ->
+              {:halt, {next_c, total, :done}}
+
+            {:ok, chunk, next_c} ->
+              new_total = total + byte_size(chunk)
+
+              if max_size != :infinity and new_total > max_size do
+                throw({:varco_stream_abort, :payload_too_large})
+              end
+
+              {[chunk], {next_c, new_total, :done}}
+
+            {:more, chunk, next_c} ->
+              new_total = total + byte_size(chunk)
+
+              if max_size != :infinity and new_total > max_size do
+                throw({:varco_stream_abort, :payload_too_large})
+              end
+
+              {[chunk], {next_c, new_total, :cont}}
+
+            {:error, _reason} ->
+              {:halt, nil}
+          end
+      end,
+      fn _ -> :ok end
+    )
+  end
 
   defp verify_forward_auth(conn, %{auth_url: nil}), do: {:ok, conn}
 
@@ -783,7 +927,8 @@ defmodule Varco.Proxy.Handler do
         {"x-forwarded-method", conn.method},
         {"x-forwarded-proto", to_string(conn.scheme)},
         {"x-forwarded-host", get_request_host(conn)},
-        {"x-forwarded-uri", conn.request_path <> if(conn.query_string != "", do: "?" <> conn.query_string, else: "")},
+        {"x-forwarded-uri",
+         conn.request_path <> if(conn.query_string != "", do: "?" <> conn.query_string, else: "")},
         {"x-real-ip", client_ip(conn)}
       ] ++
         Enum.filter(conn.req_headers, fn {k, _v} ->
@@ -875,6 +1020,24 @@ defmodule Varco.Proxy.Handler do
       |> :inet.ntoa()
       |> to_string()
 
+    trust_incoming? = not TrustedProxies.configured?() or TrustedProxies.trusted?(conn.remote_ip)
+
+    headers =
+      if trust_incoming? do
+        headers
+      else
+        Enum.reject(headers, fn {k, _} ->
+          String.downcase(k) in [
+            "x-forwarded-for",
+            "x-forwarded-proto",
+            "x-forwarded-host",
+            "x-forwarded-port",
+            "x-real-ip",
+            "forwarded"
+          ]
+        end)
+      end
+
     existing_xff =
       case List.keyfind(headers, "x-forwarded-for", 0) do
         {_, val} -> val <> ", " <> client_ip
@@ -882,15 +1045,19 @@ defmodule Varco.Proxy.Handler do
       end
 
     request_host = get_request_host(conn)
+    proto = to_string(conn.scheme)
+    port_str = to_string(conn.port)
+    rfc_forwarded = ~s(for=#{client_ip};proto=#{proto};host="#{request_host}")
 
     headers =
       headers
       |> List.keystore("host", 0, {"host", request_host})
       |> List.keystore("x-forwarded-for", 0, {"x-forwarded-for", existing_xff})
-      |> List.keystore("x-forwarded-proto", 0, {"x-forwarded-proto", to_string(conn.scheme)})
+      |> List.keystore("x-forwarded-proto", 0, {"x-forwarded-proto", proto})
       |> List.keystore("x-forwarded-host", 0, {"x-forwarded-host", request_host})
-      |> List.keystore("x-forwarded-port", 0, {"x-forwarded-port", to_string(conn.port)})
+      |> List.keystore("x-forwarded-port", 0, {"x-forwarded-port", port_str})
       |> List.keystore("x-real-ip", 0, {"x-real-ip", client_ip})
+      |> List.keystore("forwarded", 0, {"forwarded", rfc_forwarded})
 
     Enum.reduce(route.request_headers, headers, fn {k, v}, acc ->
       List.keystore(acc, String.downcase(k), 0, {String.downcase(k), v})

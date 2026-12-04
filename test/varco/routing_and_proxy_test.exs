@@ -233,10 +233,11 @@ defmodule Varco.RoutingAndProxyTest do
     assert conn.resp_body == "key-auth-string-xyz"
   end
 
-  test "forwards unknown ACME HTTP-01 challenge to matching upstream route without HTTPS redirect", %{
-    upstream_url: upstream_url,
-    proxy_port: proxy_port
-  } do
+  test "forwards unknown ACME HTTP-01 challenge to matching upstream route without HTTPS redirect",
+       %{
+         upstream_url: upstream_url,
+         proxy_port: proxy_port
+       } do
     {:ok, _route} =
       Table.add_route(%{
         id: "cm-acme-solver",

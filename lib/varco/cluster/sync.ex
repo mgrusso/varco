@@ -43,6 +43,21 @@ defmodule Varco.Cluster.Sync do
   end
 
   @doc """
+  Broadcasts a rate limit hit to remote peer nodes in the cluster (skipping local dispatch).
+  """
+  def broadcast_rate_limit_hit(key, expires_at) do
+    pids = :pg.get_members(@pg_group)
+
+    for pid <- pids, node(pid) != Node.self() do
+      send(pid, {:cluster_event, {:rate_limit_hit, key, expires_at}})
+    end
+
+    :ok
+  catch
+    _, _ -> :ok
+  end
+
+  @doc """
   Lists all connected peer nodes in the cluster.
   """
   def cluster_nodes do
@@ -148,6 +163,10 @@ defmodule Varco.Cluster.Sync do
 
   defp handle_broadcast_message({:acme_challenge, token, key_auth, domain}) do
     CertificateStore.put_acme_challenge(token, key_auth, domain)
+  end
+
+  defp handle_broadcast_message({:rate_limit_hit, key, expires_at}) do
+    Varco.Proxy.RateLimiter.record_remote_hit(key, expires_at)
   end
 
   defp handle_broadcast_message(_), do: :ok

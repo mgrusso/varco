@@ -49,7 +49,46 @@ defmodule Varco.API.Router do
 
   # Health & Ping
   get "/api/v1/ping" do
-    json(conn, 200, %{status: "ok", service: "varco"})
+    if Varco.Shutdown.draining?() do
+      json(conn, 503, %{status: "draining", service: "varco"})
+    else
+      json(conn, 200, %{status: "ok", service: "varco"})
+    end
+  end
+
+  # OpenAPI 3.0 Specification
+  get "/api/v1/openapi.json" do
+    spec = %{
+      openapi: "3.0.3",
+      info: %{
+        title: "Varco Reverse Proxy Admin API",
+        version: to_string(Application.spec(:varco, :vsn) || "1.0.0"),
+        description: "Declarative REST API for routes, TLS certificates, health, and metrics."
+      },
+      paths: %{
+        "/api/v1/ping" => %{
+          get: %{summary: "Readiness / health check (returns 503 when draining)"}
+        },
+        "/api/v1/routes" => %{
+          get: %{summary: "List all active reverse proxy routes"},
+          post: %{summary: "Create or update a reverse proxy route"}
+        },
+        "/api/v1/routes/{id}" => %{
+          delete: %{summary: "Delete a reverse proxy route by ID"}
+        },
+        "/api/v1/certificates" => %{
+          get: %{summary: "List managed TLS certificates"}
+        },
+        "/api/v1/cluster" => %{
+          get: %{summary: "Inspect BEAM cluster peers and status"}
+        },
+        "/metrics" => %{
+          get: %{summary: "Prometheus exposition format metrics"}
+        }
+      }
+    }
+
+    json(conn, 200, spec)
   end
 
   # Prometheus Exposition Format Metrics

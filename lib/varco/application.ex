@@ -5,6 +5,17 @@ defmodule Varco.Application do
   require Logger
 
   @impl true
+  def prep_stop(state) do
+    Varco.Shutdown.start_draining()
+
+    if System.get_env("VARCO_START_SERVERS") not in ["false", "0"] do
+      Process.sleep(1_000)
+    end
+
+    state
+  end
+
+  @impl true
   def start(_type, _args) do
     # Load environment configuration
     http_port = get_env_int("VARCO_HTTP_PORT", 8080)
@@ -33,6 +44,21 @@ defmodule Varco.Application do
        name: Varco.FinchVerified,
        pools: %{
          :default => [
+           conn_opts: [
+             transport_opts: [verify: :verify_peer, cacertfile: CAStore.file_path()]
+           ]
+         ]
+       }},
+      {Finch,
+       name: Varco.FinchH2,
+       pools: %{
+         :default => [protocols: [:http2], conn_opts: [transport_opts: [verify: :verify_none]]]
+       }},
+      {Finch,
+       name: Varco.FinchH2Verified,
+       pools: %{
+         :default => [
+           protocols: [:http2],
            conn_opts: [
              transport_opts: [verify: :verify_peer, cacertfile: CAStore.file_path()]
            ]
