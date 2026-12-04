@@ -87,10 +87,13 @@ defmodule Varco.API.Router do
     varco_uptime_seconds #{uptime}
     """
 
+    http_metrics = Varco.Metrics.render_prometheus()
+    full_body = if http_metrics == "", do: body, else: body <> "\n" <> http_metrics
+
     conn
     |> put_resp_header("access-control-allow-origin", "*")
     |> put_resp_content_type("text/plain; version=0.0.4")
-    |> send_resp(200, body)
+    |> send_resp(200, full_body)
   end
 
   # Routes Endpoints

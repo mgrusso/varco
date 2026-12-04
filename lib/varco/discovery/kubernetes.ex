@@ -58,6 +58,22 @@ defmodule Varco.Discovery.Kubernetes do
       tls_hosts = extract_tls_hosts(spec)
 
       strip_path = Map.get(annotations, "varco.io/strip-path", "false") == "true"
+      security_headers = Map.get(annotations, "varco.io/security-headers", "false") == "true"
+      upstream_tls_verify = Map.get(annotations, "varco.io/upstream-tls-verify", "false") == "true"
+      compress = Map.get(annotations, "varco.io/compress", "false") == "true"
+      rate_limit = Map.get(annotations, "varco.io/rate-limit")
+
+      auth_url =
+        Map.get(annotations, "varco.io/auth-url") ||
+          Map.get(annotations, "nginx.ingress.kubernetes.io/auth-url")
+
+      auth_response_headers =
+        Map.get(annotations, "varco.io/auth-response-headers") ||
+          Map.get(annotations, "nginx.ingress.kubernetes.io/auth-response-headers")
+
+      max_body_size =
+        Map.get(annotations, "varco.io/max-body-size") ||
+          Map.get(annotations, "nginx.ingress.kubernetes.io/proxy-body-size")
 
       lb_policy =
         if Map.get(annotations, "varco.io/load-balancer") == "random",
@@ -128,6 +144,13 @@ defmodule Varco.Discovery.Kubernetes do
               tls: is_tls,
               load_balancer: lb_policy,
               timeout: timeout,
+              max_body_size: max_body_size,
+              security_headers: security_headers,
+              upstream_tls_verify: upstream_tls_verify,
+              compress: compress,
+              rate_limit: rate_limit,
+              auth_url: auth_url,
+              auth_response_headers: auth_response_headers,
               metadata: %{
                 "discovery" => "kubernetes",
                 "namespace" => namespace,

@@ -17,6 +17,10 @@ defmodule Varco.Application do
       {Varco.TLS.CertificateStore, auto_self_signed: true},
       # Routing Table
       Varco.Routing.Table,
+      # Rate Limiter ETS store
+      Varco.Proxy.RateLimiter,
+      # Prometheus HTTP metrics collector
+      Varco.Metrics,
       # Upstream Health Checker
       Varco.Routing.HealthChecker,
       # Outgoing Finch connection pool for proxying
@@ -24,6 +28,15 @@ defmodule Varco.Application do
        name: Varco.Finch,
        pools: %{
          :default => [conn_opts: [transport_opts: [verify: :verify_none]]]
+       }},
+      {Finch,
+       name: Varco.FinchVerified,
+       pools: %{
+         :default => [
+           conn_opts: [
+             transport_opts: [verify: :verify_peer, cacertfile: CAStore.file_path()]
+           ]
+         ]
        }},
       # Cluster Synchronization & Node discovery
       Varco.Cluster.Sync,
@@ -111,8 +124,24 @@ defmodule Varco.Application do
     upstream = metadata.upstream || "-"
     route_id = metadata.route_id || "-"
 
-    Logger.info(
-      "[ACCESS] #{method} #{host}#{path} -> #{status} (#{duration_ms}ms, #{bytes}B) [#{route_id} -> #{upstream}]"
-    )
+    if System.get_env("VARCO_ACCESS_LOG_FORMAT") == "json" do
+      Logger.info(
+        Jason.encode!(%{
+          type: "access",
+          method: method,
+          host: host,
+          path: path,
+          status: status,
+          duration_ms: duration_ms,
+          bytes_sent: bytes,
+          route_id: route_id,
+          upstream: upstream
+        })
+      )
+    else
+      Logger.info(
+        "[ACCESS] #{method} #{host}#{path} -> #{status} (#{duration_ms}ms, #{bytes}B) [#{route_id} -> #{upstream}]"
+      )
+    end
   end
 end

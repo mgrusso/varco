@@ -18,6 +18,13 @@ defmodule Varco.Routing.Route do
             request_headers: [],
             response_headers: [],
             timeout: 300_000,
+            max_body_size: 104_857_600,
+            security_headers: false,
+            upstream_tls_verify: false,
+            compress: false,
+            rate_limit: nil,
+            auth_url: nil,
+            auth_response_headers: [],
             metadata: %{}
 
   @type t :: %__MODULE__{
@@ -32,6 +39,13 @@ defmodule Varco.Routing.Route do
           request_headers: [{String.t(), String.t()}],
           response_headers: [{String.t(), String.t()}],
           timeout: pos_integer() | :infinity,
+          max_body_size: pos_integer() | :infinity,
+          security_headers: boolean(),
+          upstream_tls_verify: boolean(),
+          compress: boolean(),
+          rate_limit: %{requests: pos_integer(), window_ms: pos_integer()} | nil,
+          auth_url: String.t() | nil,
+          auth_response_headers: [String.t()],
           metadata: map()
         }
 
@@ -98,6 +112,17 @@ defmodule Varco.Routing.Route do
         end
 
       normalized_upstreams = Enum.map(upstreams, &normalize_upstream_url/1)
+      max_body_size = parse_max_body_size(get_val(attrs, :max_body_size) || get_val(attrs, "max_body_size"))
+      security_headers = get_bool(attrs, :security_headers, false)
+      upstream_tls_verify = get_bool(attrs, :upstream_tls_verify, false)
+      compress = get_bool(attrs, :compress, false)
+      rate_limit = parse_rate_limit(get_val(attrs, :rate_limit) || get_val(attrs, "rate_limit"))
+      auth_url = get_string(attrs, :auth_url) || get_string(attrs, "auth_url")
+
+      auth_response_headers =
+        (get_list(attrs, :auth_response_headers) || get_list(attrs, "auth_response_headers") || [])
+        |> Enum.map(&String.downcase(to_string(&1)))
+        |> Enum.reject(&(&1 == ""))
 
       route = %__MODULE__{
         id: to_string(id),
@@ -111,6 +136,13 @@ defmodule Varco.Routing.Route do
         request_headers: get_headers(attrs, :request_headers),
         response_headers: get_headers(attrs, :response_headers),
         timeout: timeout,
+        max_body_size: max_body_size,
+        security_headers: security_headers,
+        upstream_tls_verify: upstream_tls_verify,
+        compress: compress,
+        rate_limit: rate_limit,
+        auth_url: auth_url,
+        auth_response_headers: auth_response_headers,
         metadata: get_map(attrs, :metadata)
       }
 
@@ -208,4 +240,79 @@ defmodule Varco.Routing.Route do
   defp generate_id do
     "route-" <> (:crypto.strong_rand_bytes(6) |> Base.encode16(case: :lower))
   end
+
+  defp parse_max_body_size(nil), do: 104_857_600
+  defp parse_max_body_size(:infinity), do: :infinity
+  defp parse_max_body_size("0"), do: :infinity
+  defp parse_max_body_size(0), do: :infinity
+  defp parse_max_body_size("infinity"), do: :infinity
+  defp parse_max_body_size(int) when is_integer(int) and int > 0, do: int
+
+  defp parse_max_body_size(bin) when is_binary(bin) do
+    trimmed = bin |> String.trim() |> String.downcase()
+
+    case Regex.run(~r/^(\d+)([kmg]?)$/, trimmed) do
+      [_, num_str, unit] ->
+        num = String.to_integer(num_str)
+
+        if num == 0 do
+          :infinity
+        else
+          multiplier =
+            case unit do
+              "k" -> 1024
+              "m" -> 1024 * 1024
+              "g" -> 1024 * 1024 * 1024
+              "" -> 1
+            end
+
+          num * multiplier
+        end
+
+      _ ->
+        104_857_600
+    end
+  end
+
+  defp parse_max_body_size(_), do: 104_857_600
+
+  defp parse_rate_limit(nil), do: nil
+
+  defp parse_rate_limit(%{requests: r, window_ms: w})
+       when is_integer(r) and r > 0 and is_integer(w) and w > 0 do
+    %{requests: r, window_ms: w}
+  end
+
+  defp parse_rate_limit(%{"requests" => r, "window_ms" => w})
+       when is_integer(r) and r > 0 and is_integer(w) and w > 0 do
+    %{requests: r, window_ms: w}
+  end
+
+  defp parse_rate_limit(bin) when is_binary(bin) do
+    case Regex.run(~r/^\s*(\d+)\s*\/\s*(\d*)\s*(ms|s|m|h)?\s*$/i, bin) do
+      [_, req_str, win_num_str, unit] ->
+        requests = String.to_integer(req_str)
+        win_num = if win_num_str == "", do: 1, else: String.to_integer(win_num_str)
+
+        multiplier =
+          case String.downcase(unit) do
+            "ms" -> 1
+            "s" -> 1000
+            "m" -> 60_000
+            "h" -> 3_600_000
+            "" -> 1000
+          end
+
+        if requests > 0 and win_num > 0 do
+          %{requests: requests, window_ms: win_num * multiplier}
+        else
+          nil
+        end
+
+      _ ->
+        nil
+    end
+  end
+
+  defp parse_rate_limit(_), do: nil
 end
