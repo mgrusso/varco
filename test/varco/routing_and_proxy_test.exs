@@ -61,6 +61,10 @@ defmodule Varco.RoutingAndProxyTest do
             "x-received-host",
             List.first(get_req_header(conn, "host")) || "none"
           )
+          |> put_resp_header(
+            "x-received-xfp",
+            List.first(get_req_header(conn, "x-forwarded-port")) || "none"
+          )
           |> send_resp(200, "Upstream body: #{body}")
 
         "/auth-challenge" ->
@@ -185,6 +189,7 @@ defmodule Varco.RoutingAndProxyTest do
     # Verify X-Forwarded-For was chained
     assert List.first(get_resp_header(conn, "x-received-xff")) =~ "192.168.1.50"
     assert List.first(get_resp_header(conn, "x-received-host")) =~ "app.local"
+    assert List.first(get_resp_header(conn, "x-received-xfp")) == "80"
   end
 
   test "path stripping removes route prefix before forwarding", %{upstream_url: upstream_url} do

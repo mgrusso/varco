@@ -132,7 +132,7 @@ defmodule Varco.Proxy.Handler do
     query_str = if conn.query_string != "", do: "?" <> conn.query_string, else: ""
     upstream_path = full_path <> query_str
 
-    headers = prepare_websocket_upstream_headers(conn, route, host, port)
+    headers = prepare_websocket_upstream_headers(conn, route)
 
     subprotocols =
       case get_req_header(conn, "sec-websocket-protocol") do
@@ -465,31 +465,9 @@ defmodule Varco.Proxy.Handler do
   defp calculate_target_path(path, _route), do: path
 
   defp prepare_upstream_headers(conn, route) do
-    client_ip =
-      conn.remote_ip
-      |> :inet.ntoa()
-      |> to_string()
-
-    cleaned = filter_hop_by_hop(conn.req_headers)
-
-    existing_xff =
-      case List.keyfind(cleaned, "x-forwarded-for", 0) do
-        {_, val} -> val <> ", " <> client_ip
-        nil -> client_ip
-      end
-
-    headers =
-      cleaned
-      |> List.keystore("host", 0, {"host", get_request_host(conn)})
-      |> List.keystore("x-forwarded-for", 0, {"x-forwarded-for", existing_xff})
-      |> List.keystore("x-forwarded-proto", 0, {"x-forwarded-proto", to_string(conn.scheme)})
-      |> List.keystore("x-forwarded-host", 0, {"x-forwarded-host", get_request_host(conn)})
-      |> List.keystore("x-real-ip", 0, {"x-real-ip", client_ip})
-
-    # Add custom route request headers
-    Enum.reduce(route.request_headers, headers, fn {k, v}, acc ->
-      List.keystore(acc, String.downcase(k), 0, {String.downcase(k), v})
-    end)
+    conn.req_headers
+    |> filter_hop_by_hop()
+    |> apply_forwarded_headers(conn, route)
   end
 
   defp filter_hop_by_hop(headers) do
@@ -579,12 +557,7 @@ defmodule Varco.Proxy.Handler do
     end
   end
 
-  defp prepare_websocket_upstream_headers(conn, route, host, port) do
-    client_ip =
-      conn.remote_ip
-      |> :inet.ntoa()
-      |> to_string()
-
+  defp prepare_websocket_upstream_headers(conn, route) do
     excluded = [
       "connection",
       "upgrade",
@@ -600,9 +573,16 @@ defmodule Varco.Proxy.Handler do
       "host"
     ]
 
-    headers =
-      conn.req_headers
-      |> Enum.reject(fn {k, _v} -> String.downcase(k) in excluded end)
+    conn.req_headers
+    |> Enum.reject(fn {k, _v} -> String.downcase(k) in excluded end)
+    |> apply_forwarded_headers(conn, route)
+  end
+
+  defp apply_forwarded_headers(headers, conn, route) do
+    client_ip =
+      conn.remote_ip
+      |> :inet.ntoa()
+      |> to_string()
 
     existing_xff =
       case List.keyfind(headers, "x-forwarded-for", 0) do
@@ -610,12 +590,15 @@ defmodule Varco.Proxy.Handler do
         nil -> client_ip
       end
 
+    request_host = get_request_host(conn)
+
     headers =
       headers
-      |> List.keystore("host", 0, {"host", "#{host}:#{port}"})
+      |> List.keystore("host", 0, {"host", request_host})
       |> List.keystore("x-forwarded-for", 0, {"x-forwarded-for", existing_xff})
       |> List.keystore("x-forwarded-proto", 0, {"x-forwarded-proto", to_string(conn.scheme)})
-      |> List.keystore("x-forwarded-host", 0, {"x-forwarded-host", get_request_host(conn)})
+      |> List.keystore("x-forwarded-host", 0, {"x-forwarded-host", request_host})
+      |> List.keystore("x-forwarded-port", 0, {"x-forwarded-port", to_string(conn.port)})
       |> List.keystore("x-real-ip", 0, {"x-real-ip", client_ip})
 
     Enum.reduce(route.request_headers, headers, fn {k, v}, acc ->
